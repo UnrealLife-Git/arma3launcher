@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Folder, Download, Play, Settings, AlertCircle, CheckCircle, Clock, Radio, Monitor, X, Minimize, Server, ExternalLink } from 'lucide-react'
 import toast, { Toaster } from 'react-hot-toast'
 import { config } from './config/config'
+import type { NewsItem, NewsResult } from '../electron/services/NewsService'
 
 type LauncherState = 'idle' | 'locating' | 'downloading' | 'launching' | 'ready' | 'checking'
 type TabType = 'home' | 'news' | 'servers' | 'mods' | 'links' | 'settings'
@@ -24,9 +25,11 @@ function App() {
   const [serverFps, setServerFps] = useState<number>(0)
   const [serverUptime, setServerUptime] = useState<string>('0:00:00')
   const [hasRconData, setHasRconData] = useState<boolean>(false)
-  const [news, setNews] = useState<any[]>([])
-  const [criticalNews, setCriticalNews] = useState<any[]>([])
-  const [lastToastMessage, setLastToastMessage] = useState<string>('')
+  const [news, setNews] = useState<NewsItem[]>([])
+  const [newsLoading, setNewsLoading] = useState(false)
+  const [newsError, setNewsError] = useState<string | null>(null)
+  const [newsCached, setNewsCached] = useState(false)
+  const lastToastMessage = useRef('')
 
   // État pour la gestion multi-serveurs
   const [selectedServerId, setSelectedServerId] = useState<string>(
@@ -47,26 +50,24 @@ function App() {
       const { message, success, error, data, fileProgress, timeRemaining } = payload
       const toastKey = `${message}-${success || error || ''}`
 
-      if (lastToastMessage === toastKey) return
-
       if (message === 'arma3Path-ready' || message === 'arma3Path-mod-loaded') {
         setState('ready')
-        setLastToastMessage(toastKey)
-        setTimeout(() => setLastToastMessage(''), 1000)
+        lastToastMessage.current = toastKey
+        setTimeout(() => { lastToastMessage.current = '' }, 1000)
       }
       if (message === 'arma3Path-not-loaded' || message === 'arma3Path-invalid') {
         setState('idle')
-        setLastToastMessage(toastKey)
+        lastToastMessage.current = toastKey
         toast.error('❌ ' + (error || 'Chemin invalide'), { id: 'arma3-error' })
-        setTimeout(() => setLastToastMessage(''), 1000)
+        setTimeout(() => { lastToastMessage.current = '' }, 1000)
       }
       if (message === 'updateMod-needed') {
         setState('ready')
         setModsStatus('outdated')
-        if (lastToastMessage !== toastKey) {
-          setLastToastMessage(toastKey)
+        if (lastToastMessage.current !== toastKey) {
+          lastToastMessage.current = toastKey
           toast('📦 Mods à synchroniser', { id: 'mods-update' })
-          setTimeout(() => setLastToastMessage(''), 1000)
+          setTimeout(() => { lastToastMessage.current = '' }, 1000)
         }
       }
       if (message === 'mods-check-complete') {
@@ -78,25 +79,35 @@ function App() {
         setFileName('')
         setEta('')
 
-        if (lastToastMessage !== toastKey) {
-          setLastToastMessage(toastKey)
-          setTimeout(() => setLastToastMessage(''), 1000)
+        if (lastToastMessage.current !== toastKey) {
+          lastToastMessage.current = toastKey
+          setTimeout(() => { lastToastMessage.current = '' }, 1000)
         }
+      }
+      if (message === 'mods-check-error') {
+        setState('idle')
+        setModsStatus('outdated')
+        toast.error('❌ ' + (error || 'Erreur de vérification des mods'), { id: 'mods-check-error' })
+      }
+      if (message === 'maintenance') {
+        setState('ready')
+        setModsStatus('outdated')
+        toast.error(success || 'Le serveur est en maintenance')
       }
       if (message === 'cleanup-start') {
         setState('downloading')
         setModsStatus('downloading')
-        if (lastToastMessage !== toastKey) {
-          setLastToastMessage(toastKey)
+        if (lastToastMessage.current !== toastKey) {
+          lastToastMessage.current = toastKey
           toast.loading('🗑️ ' + (success || 'Nettoyage en cours...'), { id: 'cleanup' })
-          setTimeout(() => setLastToastMessage(''), 1000)
+          setTimeout(() => { lastToastMessage.current = '' }, 1000)
         }
       }
       if (message === 'cleanup-complete') {
-        if (lastToastMessage !== toastKey) {
-          setLastToastMessage(toastKey)
+        if (lastToastMessage.current !== toastKey) {
+          lastToastMessage.current = toastKey
           toast.success('✅ ' + (success || 'Nettoyage terminé'), { id: 'cleanup' })
-          setTimeout(() => setLastToastMessage(''), 1000)
+          setTimeout(() => { lastToastMessage.current = '' }, 1000)
         }
       }
       if (message === 'download-start') {
@@ -120,10 +131,10 @@ function App() {
           setEta('')
         }, 2000) // 2 secondes pour voir 100% puis disparition
 
-        if (lastToastMessage !== toastKey) {
-          setLastToastMessage(toastKey)
+        if (lastToastMessage.current !== toastKey) {
+          lastToastMessage.current = toastKey
           toast.success('✅ Mods synchronisés avec succès', { id: 'download-complete' })
-          setTimeout(() => setLastToastMessage(''), 1000)
+          setTimeout(() => { lastToastMessage.current = '' }, 1000)
         }
       }
       if (message === 'download-error') {
@@ -135,14 +146,17 @@ function App() {
         setFileName('')
         setEta('')
 
-        if (lastToastMessage !== toastKey) {
-          setLastToastMessage(toastKey)
+        if (lastToastMessage.current !== toastKey) {
+          lastToastMessage.current = toastKey
           toast.error('❌ ' + (error || 'Erreur de téléchargement'), { id: 'download-error' })
-          setTimeout(() => setLastToastMessage(''), 1000)
+          setTimeout(() => { lastToastMessage.current = '' }, 1000)
         }
       }
       if (message === 'tfar-install-start') {
         toast.loading('📦 Installation TFAR...', { id: 'tfar-install' })
+      }
+      if (message === 'resources-sync-error') {
+        toast.error('❌ ' + (error || 'Erreur de synchronisation des ressources'), { id: 'resources-sync-error' })
       }
       if (message === 'tfar-install-success') {
         toast.success('✅ ' + (success || 'TFAR installé'), { id: 'tfar-install' })
@@ -151,10 +165,10 @@ function App() {
         toast.error('❌ ' + (error || 'Erreur installation TFAR'), { id: 'tfar-install' })
       }
       if (message === 'launch-game-success') {
-        if (lastToastMessage !== toastKey) {
-          setLastToastMessage(toastKey)
+        if (lastToastMessage.current !== toastKey) {
+          lastToastMessage.current = toastKey
           toast.success('🚀 Jeu lancé avec succès !', { id: 'game-launch' })
-          setTimeout(() => setLastToastMessage(''), 1000)
+          setTimeout(() => { lastToastMessage.current = '' }, 1000)
         }
       }
       if (message === 'server-info-update') {
@@ -196,7 +210,7 @@ function App() {
     window.ipcRenderer.invoke('get-arma3-path').then((path) => {
       if (path) {
         setArma3Path(path)
-        setState('ready')
+        setState(current => current === 'idle' ? 'ready' : current)
       }
     })
 
@@ -224,24 +238,31 @@ function App() {
       }
     })
 
-    // Récupérer les actualités
-    window.ipcRenderer.invoke('get-news').then((newsItems) => {
-      if (newsItems) {
-        setNews(newsItems)
-      }
-    })
-
-    // Récupérer les actualités critiques
-    window.ipcRenderer.invoke('get-critical-news').then((criticalItems) => {
-      if (criticalItems) {
-        setCriticalNews(criticalItems)
-      }
-    })
-
     return () => {
       window.ipcRenderer.off('main-process-message', handleMessage)
     }
-  }, [lastToastMessage])
+  }, [])
+
+  const loadNews = useCallback(async () => {
+    setNewsLoading(true)
+    try {
+      const result: NewsResult = await window.ipcRenderer.invoke('get-news')
+      setNews(result.items)
+      setNewsCached(result.cached)
+      setNewsError(null)
+    } catch (error) {
+      console.error('Erreur récupération actualités:', error)
+      setNewsError('Impossible de charger les actualités. Réessayez plus tard.')
+    } finally {
+      setNewsLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadNews()
+    const interval = setInterval(() => void loadNews(), config.news.refreshInterval)
+    return () => clearInterval(interval)
+  }, [loadNews])
 
   // Auto-refresh du statut serveur toutes les 30 secondes
   useEffect(() => {
@@ -372,10 +393,12 @@ function App() {
         setServerName(config.servers[0].name)
         setServerMap('')
       }
-      setState('ready')
+    }).catch((error) => {
+      console.error('Erreur récupération statut serveur:', error)
+      toast.error('Impossible de récupérer le statut du serveur')
     })
     // Vérifier aussi les mods
-    window.ipcRenderer.send('check-mods')
+    window.ipcRenderer.send('check-mods', true)
   }
 
   const handleLaunch = () => {
@@ -558,7 +581,10 @@ function App() {
           />}
           {activeTab === 'news' && <NewsTab
             news={news}
-            criticalNews={criticalNews}
+            loading={newsLoading}
+            error={newsError}
+            cached={newsCached}
+            onRefresh={loadNews}
           />}
           {activeTab === 'servers' && <ServersTab
             servers={config.servers}
@@ -644,7 +670,7 @@ function HomeTab({
             <div className="text-center mb-4 sm:mb-6">
               <div className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-orange-500/10 border border-orange-500/20 mb-4">
                 <div className="w-2 h-2 bg-orange-400 rounded-full animate-pulse"></div>
-                <span className="text-orange-300 text-sm font-medium uppercase tracking-wider">Serveur Français • Semi‑RP</span>
+                <span className="text-orange-300 text-sm font-medium uppercase tracking-wider">Serveur Français • RP</span>
               </div>
 
               <h2 className="hero-title text-3xl sm:text-4xl font-black text-transparent bg-clip-text bg-gradient-to-r from-orange-200 via-orange-100 to-orange-200 leading-tight mb-3">
@@ -733,7 +759,7 @@ function HomeTab({
 
           {/* CTA Buttons */}
           <div className="flex flex-wrap justify-center gap-2">
-            {serverStatus === 'online' && modsStatus === 'synced' ? (
+            {serverStatus === 'online' && modsStatus === 'synced' && state !== 'checking' && state !== 'downloading' ? (
               <button
                 onClick={onConnect}
                 className="btn-join hero-cta-primary"
@@ -744,10 +770,11 @@ function HomeTab({
             ) : (
               <button
                 onClick={onRefreshStatus}
+                disabled={state === 'checking' || state === 'downloading'}
                 className="btn-join hero-cta-primary"
               >
                 <Clock className={`w-5 h-5 ${state === 'checking' ? 'animate-spin' : 'animate-pulse'}`} />
-                <span>{state === 'checking' ? 'Vérification...' : 'Actualiser le statut'}</span>
+                <span>{state === 'checking' ? 'Vérification...' : state === 'downloading' ? 'Synchronisation des mods...' : 'Actualiser le statut'}</span>
               </button>
             )}
 
@@ -757,7 +784,7 @@ function HomeTab({
           {/* Info supplémentaire */}
           <div className="text-center mt-4 pt-3 border-t border-orange-600/20">
             <p className="text-xs text-gray-400 max-w-xl mx-auto">
-              <span className="font-medium text-orange-300">90% contenu original</span> • Semi‑RP authentique
+              <span className="font-medium text-orange-300">90% contenu original</span> • RP authentique
             </p>
           </div>
         </div>
@@ -769,14 +796,21 @@ function HomeTab({
 // Composant Onglet Actualités
 function NewsTab({
   news,
-  criticalNews
+  loading,
+  error,
+  cached,
+  onRefresh
 }: {
-  news: any[]
-  criticalNews: any[]
+  news: NewsItem[]
+  loading: boolean
+  error: string | null
+  cached: boolean
+  onRefresh: () => void
 }) {
+  const criticalNews = news.filter(item => item.priority === 'critical')
   // Éviter les doublons: retirer les actualités critiques de la liste générale
-  const criticalIds = new Set((criticalNews || []).map((n: any) => n.id))
-  const filteredNews = (news || []).filter((n: any) => !criticalIds.has(n.id))
+  const criticalIds = new Set(criticalNews.map(n => n.id))
+  const filteredNews = news.filter(n => !criticalIds.has(n.id))
 
   return (
     <div className="space-y-4">
@@ -786,6 +820,11 @@ function NewsTab({
         <p className="text-sm text-gray-400 max-w-xl mx-auto">
           Dernières nouvelles et événements du serveur
         </p>
+        <button className="btn-secondary mt-3" onClick={onRefresh} disabled={loading}>
+          {loading ? 'Chargement...' : 'Actualiser les actualités'}
+        </button>
+        {error && <p className="text-sm text-red-400 mt-2" role="alert">{error}</p>}
+        {!error && cached && <p className="text-sm text-orange-300 mt-2">Actualités enregistrées localement : le serveur est indisponible.</p>}
       </div>
 
       {/* Actualités critiques */}
@@ -853,20 +892,20 @@ function NewsTab({
                 {item.actionButton && (
                   <button
                     className="btn-secondary text-xs"
-                    onClick={() => window.ipcRenderer.invoke('open-url', item.actionButton.url)}
+                    onClick={() => item.actionButton && window.ipcRenderer.invoke('open-url', item.actionButton.url)}
                   >
                     {item.actionButton.text}
                   </button>
                 )}
               </div>
             </div>
-          )) : (
+          )) : !loading && !error ? (
             <div className="text-center text-gray-400 py-12">
               <Radio className="w-16 h-16 mx-auto mb-4 opacity-50" />
               <h4 className="text-lg font-medium mb-2">Aucune actualité pour le moment</h4>
               <p className="text-sm">Les dernières nouvelles apparaîtront ici dès qu'elles seront disponibles.</p>
             </div>
-          )}
+          ) : null}
         </div>
       </div>
     </div>

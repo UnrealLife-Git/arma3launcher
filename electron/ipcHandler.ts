@@ -7,7 +7,8 @@ import os from "node:os";
 import { config } from "../src/config/config";
 import { spawn } from "child_process";
 
-import { downloadFileWithResume } from "./services/ModDownloadService";
+import { calculateFileSha256, downloadFileWithResume } from "./services/ModDownloadService";
+import { fetchResourceIndex, resourceUrl } from "./services/DownloadSecurity";
 import { ManifestService } from "./services/ManifestService";
 import { NewsService } from "./services/NewsService";
 import { SteamQueryService } from "./services/SteamQueryService";
@@ -70,6 +71,23 @@ function sendMessage(
 
 // Gestionnaire principal IPC
 export function setupIpcHandlers(win: BrowserWindow) {
+  let modsOperation: Promise<void> = Promise.resolve();
+  let modsNeedIntegrityCheck = false;
+  const queueModsOperation = (operation: () => Promise<void>) => {
+    modsOperation = modsOperation.then(operation).catch(error => {
+      console.error("Erreur lors de l'opération sur les mods:", error);
+      sendMessage(win, "mods-check-error", undefined, error instanceof Error ? error.message : "Erreur de synchronisation");
+    });
+    return modsOperation;
+  };
+  const checkMods = async (downloadIfNeeded = false) => {
+    const result = await checkModsWithManifest(win);
+    modsNeedIntegrityCheck = result === "integrity";
+    if (downloadIfNeeded && (result === "outdated" || result === "integrity")) {
+      await downloadMods(modsNeedIntegrityCheck);
+    }
+  };
+
   // Initialiser Steam Query (SANS MOT DE PASSE)
   steamQueryService = new SteamQueryService();
   console.log(`✅ Steam Query activé pour ${config.servers[0].ip}:${config.servers[0].queryPort}`);
@@ -114,16 +132,6 @@ export function setupIpcHandlers(win: BrowserWindow) {
     let arma3Path = store.get("arma3Path") as string | null;
     const firstLaunch = store.get("firstLaunch");
 
-    // Chargement des actualités (système JSON moderne)
-    try {
-      if (newsService) {
-        const newsItems = await newsService.getNews();
-        console.log(`✅ ${newsItems.length} actualités chargées`);
-      }
-    } catch (error) {
-      console.error("Erreur lors du chargement des actualités:", error);
-    }
-
     // Tente de récupérer le chemin depuis le registre si non défini
     if (!arma3Path || arma3Path === "null") {
       arma3Path = await getArma3PathFromRegistry();
@@ -158,7 +166,7 @@ export function setupIpcHandlers(win: BrowserWindow) {
     }
 
     // Vérification optimisée des mods
-    await checkModsWithManifest(win);
+    await queueModsOperation(() => checkMods());
   });
 
   // Gestionnaire de sélection manuelle du dossier Arma 3
@@ -176,7 +184,7 @@ export function setupIpcHandlers(win: BrowserWindow) {
         if (await isValidArma3Path(selectedPath)) {
           store.set("arma3Path", selectedPath);
           sendMessage(win, "arma3Path-ready", "Arma 3 trouvé");
-          await checkModsWithManifest(win);
+          await queueModsOperation(() => checkMods());
         } else {
           sendMessage(
             win,
@@ -198,13 +206,13 @@ export function setupIpcHandlers(win: BrowserWindow) {
   });
 
   // Gestionnaire de vérification manuelle des mods
-  ipcMain.on("check-mods", async () => {
+  ipcMain.on("check-mods", async (_event, downloadIfNeeded = false) => {
     console.log("🔄 Vérification manuelle des mods demandée");
-    await checkModsWithManifest(win);
+    await queueModsOperation(() => checkMods(downloadIfNeeded));
   });
 
   // Gestionnaire de téléchargement des mods OPTIMISÉ avec Manifest
-  ipcMain.on("download-mods", async () => {
+  async function downloadMods(verifyIntegrity = false) {
     const arma3Path = store.get("arma3Path") as string | null;
     if (!arma3Path) {
       sendMessage(win, "download-error", undefined, "Chemin Arma 3 non trouvé");
@@ -220,7 +228,7 @@ export function setupIpcHandlers(win: BrowserWindow) {
 
       // Utiliser le système Manifest pour téléchargement optimisé
       const manifestService = new ManifestService(config.mods.manifestUrl, modPath);
-      const delta = await manifestService.calculateDelta(addonsPath);
+      const delta = await manifestService.calculateDelta(addonsPath, verifyIntegrity);
 
       // Nettoyer les fichiers orphelins AVANT le téléchargement
       if (delta.toDelete.length > 0) {
@@ -238,6 +246,7 @@ export function setupIpcHandlers(win: BrowserWindow) {
             }
           } catch (error) {
             console.error(`   ❌ Erreur suppression ${fileToDelete}:`, error);
+            throw error;
           }
         }
 
@@ -247,6 +256,7 @@ export function setupIpcHandlers(win: BrowserWindow) {
       }
 
       if (delta.toDownload.length === 0) {
+        await manifestService.saveLocalManifest(delta.serverManifest);
         sendMessage(win, "download-complete", "Mods déjà à jour");
         return;
       }
@@ -262,7 +272,7 @@ export function setupIpcHandlers(win: BrowserWindow) {
         let lastBytesForThisFile = 0;
 
         await downloadFileWithResume(
-          `${config.mods.urlMods}/${fileToDownload.name}`,
+          `${config.mods.urlMods}/${encodeURIComponent(fileToDownload.name)}`,
           destination,
           (p) => {
             const bytesForThisFile = Math.floor((fileToDownload.size || 0) * (p.percent / 100));
@@ -299,10 +309,7 @@ export function setupIpcHandlers(win: BrowserWindow) {
       }
 
       // Sauvegarder le nouveau manifest local
-      const serverManifest = await manifestService.fetchServerManifest();
-      if (serverManifest) {
-        await manifestService.saveLocalManifest(serverManifest);
-      }
+      await manifestService.saveLocalManifest(delta.serverManifest);
 
       sendMessage(win, "download-complete", "Mods synchronisés avec succès");
       sendMessage(win, "arma3Path-mod-loaded", "Jeu prêt à être lancé");
@@ -327,6 +334,10 @@ export function setupIpcHandlers(win: BrowserWindow) {
         errorMessage
       );
     }
+  }
+
+  ipcMain.on("download-mods", async () => {
+    await queueModsOperation(() => downloadMods(modsNeedIntegrityCheck));
   });
 
   // Gestionnaire de récupération du chemin d'Arma 3
@@ -467,12 +478,12 @@ export function setupIpcHandlers(win: BrowserWindow) {
 
   // Gestionnaire des actualités
   ipcMain.handle("get-news", async () => {
-    if (!newsService) return [];
+    if (!newsService) throw new Error("Service d'actualités non initialisé");
     try {
       return await newsService.getNews();
     } catch (error) {
       console.error("Erreur récupération actualités:", error);
-      return [];
+      throw error;
     }
   });
 
@@ -523,6 +534,7 @@ export function setupIpcHandlers(win: BrowserWindow) {
 
     try {
       sendMessage(win, "tfar-install-start", "Installation du plugin TFAR...");
+      const verifiedResources = await fetchResourceIndex(config.mods.urlRessources);
 
       // Chercher les dossiers/plugins TFAR possibles
       const candidates = [
@@ -538,9 +550,14 @@ export function setupIpcHandlers(win: BrowserWindow) {
       for (const dir of ts3PluginCandidates) {
         if (await fs.pathExists(dir)) {
           const files = await fs.readdir(dir);
-          const plugin = files.find((f) => f.toLowerCase().endsWith(".ts3_plugin"));
+          const plugin = files.find((f) => f.toLowerCase().endsWith(".ts3_plugin") &&
+            verifiedResources.some(entry => entry.name.split("/").pop()?.toLowerCase() === f.toLowerCase()));
           if (plugin) {
             const fullPath = path.join(dir, plugin);
+            const expected = verifiedResources.find(entry => entry.name.split("/").pop()?.toLowerCase() === plugin.toLowerCase())!;
+            if ((await calculateFileSha256(fullPath)).toLowerCase() !== expected.hash.toLowerCase()) {
+              throw new Error("Le plugin TFAR local ne correspond pas à la version vérifiée du serveur");
+            }
             const result = await shell.openPath(fullPath);
             if (result) {
               // shell.openPath renvoie une chaîne vide en cas de succès, sinon message d'erreur
@@ -583,6 +600,10 @@ export function setupIpcHandlers(win: BrowserWindow) {
       }
 
       for (const f of pluginFiles) {
+        const expected = verifiedResources.find(entry => entry.name.split("/").pop()?.toLowerCase() === f.toLowerCase());
+        if (!expected || (await calculateFileSha256(path.join(sourcePluginsDir, f))).toLowerCase() !== expected.hash.toLowerCase()) {
+          throw new Error(`Plugin TFAR non vérifié : ${f}`);
+        }
         await fs.copy(path.join(sourcePluginsDir, f), path.join(tsPluginsDir, f), { overwrite: true });
       }
 
@@ -616,9 +637,12 @@ export function setupIpcHandlers(win: BrowserWindow) {
 }
 
 // Vérification optimisée des mods avec Manifest
-async function checkModsWithManifest(win: BrowserWindow) {
+async function checkModsWithManifest(win: BrowserWindow): Promise<"synced" | "outdated" | "integrity" | "error"> {
   const arma3Path = store.get("arma3Path") as string | null;
-  if (!arma3Path) return false;
+  if (!arma3Path) {
+    sendMessage(win, "mods-check-error", undefined, "Sélectionnez le dossier Arma 3 dans Config");
+    return "error";
+  }
 
   const modPath = `${arma3Path}\\${config.mods.folderName}`;
   const addonsPath = `${modPath}\\addons`;
@@ -648,6 +672,7 @@ async function checkModsWithManifest(win: BrowserWindow) {
           }
         } catch (error) {
           console.error(`   ❌ Erreur suppression ${fileToDelete}:`, error);
+          throw error;
         }
       }
 
@@ -657,8 +682,8 @@ async function checkModsWithManifest(win: BrowserWindow) {
     }
 
     // Vérifier si le serveur a des mods ou non
-    const serverManifest = await manifestService.fetchServerManifest();
-    const serverHasNoMods = !serverManifest || serverManifest.files.length === 0;
+    const serverManifest = delta.serverManifest;
+    const serverHasNoMods = serverManifest.files.length === 0;
 
     // Si le serveur n'a aucun mod, considérer comme synchronisé après nettoyage
     if (serverHasNoMods && delta.toDownload.length === 0) {
@@ -669,11 +694,16 @@ async function checkModsWithManifest(win: BrowserWindow) {
       }
 
       sendMessage(win, "mods-check-complete", "Aucun mod requis - synchronisé");
-      return true;
+      return "synced";
     }
 
     // Si aucune différence détectée et qu'il y a des mods sur le serveur, faire une vérification rapide d'intégrité pour confirmer
-    if (delta.toDownload.length === 0 && delta.toDelete.length === 0) {
+    if (delta.toDownload.length === 0) {
+      if (delta.toDelete.length > 0) {
+        await manifestService.saveLocalManifest(serverManifest);
+        sendMessage(win, "mods-check-complete", "Mods à jour");
+        return "synced";
+      }
       const isQuickCheckOk = await manifestService.quickIntegrityCheck(
         addonsPath,
         config.performance.quickCheckSampleSize
@@ -681,12 +711,15 @@ async function checkModsWithManifest(win: BrowserWindow) {
 
       if (isQuickCheckOk) {
         sendMessage(win, "mods-check-complete", "Mods à jour");
-        return true;
+        return "synced";
       }
 
       // Si le check rapide échoue, forcer une re-synchronisation
       console.log("⚠️ Quick check failed, forcing re-sync - will re-download suspicious files");
-      // On continue vers la logique de téléchargement pour forcer une re-sync
+      if (!config.maintenance) {
+        sendMessage(win, "updateMod-needed", "Vérification d'intégrité des mods requise");
+        return "integrity";
+      }
     }
 
     // Notifier les mises à jour nécessaires
@@ -699,13 +732,14 @@ async function checkModsWithManifest(win: BrowserWindow) {
         "updateMod-needed",
         `${delta.toDownload.length} fichier(s) à synchroniser (${sizeGB} GB)`
       );
+      return "outdated";
     }
 
-    return true;
+    return "error";
   } catch (error) {
     console.error("Erreur lors de la vérification des mods:", error);
-    sendMessage(win, "mods-check-error", undefined, "Erreur de vérification");
-    return false;
+    sendMessage(win, "mods-check-error", undefined, error instanceof Error ? error.message : "Erreur de vérification");
+    return "error";
   }
 }
 
@@ -724,108 +758,7 @@ async function syncServerResources(win: BrowserWindow) {
   console.log(resourcesBaseUrl);
 
   try {
-    // Essayer de récupérer un index JSON listant les ressources
-    const candidateIndexes = [
-      `${resourcesBaseUrl.replace(/\/$/, "")}/index.json`,
-      `${resourcesBaseUrl.replace(/\/$/, "")}/list.json`,
-    ];
-
-    let resourcesList: Array<string | { name: string; hash?: string; size?: number }> | null = null;
-    for (const idxUrl of candidateIndexes) {
-      try {
-        const res = await fetch(idxUrl);
-        if (res.ok) {
-          const json = await res.json();
-          if (Array.isArray(json)) {
-            resourcesList = json as Array<string | { name: string; hash?: string; size?: number }>;
-            break;
-          }
-        }
-      } catch {
-        // ignore and try next
-      }
-    }
-
-    // Fallback: pas d'index JSON -> parser des listings HTML (base et /addons/) de manière récursive
-    if (!resourcesList) {
-      const startBases = [
-        resourcesBaseUrl.replace(/\/$/, "/"),
-        `${resourcesBaseUrl.replace(/\/$/, "")}/addons/`,
-      ];
-
-      const visited = new Set<string>();
-      const queue: string[] = [];
-      const collected: string[] = [];
-
-      // Enqueue bases
-      for (const b of startBases) {
-        try {
-          const u = new URL(b);
-          // Forcer slash final pour les dossiers
-          const normalized = u.toString().endsWith("/") ? u.toString() : `${u.toString()}/`;
-          queue.push(normalized);
-        } catch {
-          // ignore invalid URL
-        }
-      }
-
-      const origin = (() => {
-        try { return new URL(resourcesBaseUrl).origin; } catch { return null; }
-      })();
-      const basePathname = (() => {
-        try { return new URL(resourcesBaseUrl).pathname; } catch { return "/"; }
-      })();
-
-      while (queue.length > 0) {
-        const current = queue.shift()!;
-        if (visited.has(current)) continue;
-        visited.add(current);
-        try {
-          const res = await fetch(current);
-          if (!res.ok) continue;
-          const html = await res.text();
-          const hrefRegex = /href\s*=\s*"([^"]+)"/gi;
-          let match: RegExpExecArray | null;
-          while ((match = hrefRegex.exec(html)) !== null) {
-            const href = match[1];
-            if (!href || href === "../") continue;
-            let resolved: string;
-            try {
-              resolved = new URL(href, current).toString();
-            } catch {
-              continue;
-            }
-
-            // Conserver uniquement les URLs dans le même origin et sous le même chemin de base
-            try {
-              const urlObj = new URL(resolved);
-              if (origin && urlObj.origin !== origin) continue;
-              if (!urlObj.pathname.startsWith(basePathname)) continue;
-
-              if (urlObj.pathname.endsWith("/")) {
-                // sous-dossier -> exploration récursive (limiter taille via visited)
-                if (!visited.has(urlObj.toString())) queue.push(urlObj.toString());
-              } else {
-                const lower = urlObj.pathname.toLowerCase();
-                if (lower.endsWith(".dll") || lower.endsWith(".ts3_plugin")) {
-                  if (!collected.includes(urlObj.toString())) collected.push(urlObj.toString());
-                }
-              }
-            } catch {
-              // ignore
-            }
-          }
-        } catch {
-          // ignorer et continuer
-        }
-      }
-
-      if (collected.length > 0) {
-        resourcesList = collected;
-      } else {
-        return; // rien trouvé
-      }
-    }
+    const resourcesList = await fetchResourceIndex(resourcesBaseUrl);
 
     const modRoot = path.join(arma3Path, config.mods.folderName);
     const ts3TargetDir = path.join(modRoot, "task_force_radio");
@@ -833,16 +766,10 @@ async function syncServerResources(win: BrowserWindow) {
     await fs.ensureDir(ts3TargetDir);
 
     for (const entry of resourcesList) {
-      const name = typeof entry === "string" ? entry : entry?.name;
-      const hash = typeof entry === "object" && entry ? entry.hash : undefined;
-      if (!name || typeof name !== "string") continue;
-
+      const { name, hash } = entry;
       const lower = name.toLowerCase();
-      const fileName = path.basename(name);
-      const normalizedBase = resourcesBaseUrl.replace(/\/$/, "");
-      const fileUrl = name.startsWith("http")
-        ? name
-        : `${normalizedBase}/${name.replace(/^\//, "")}`;
+      const fileName = name.split("/").pop()!;
+      const fileUrl = resourceUrl(resourcesBaseUrl, name);
 
       let destination: string | null = null;
       if (lower.endsWith(".dll")) {
@@ -856,15 +783,12 @@ async function syncServerResources(win: BrowserWindow) {
         continue;
       }
 
-      try {
-        await downloadFileWithResume(fileUrl, destination, undefined, hash);
-      } catch (e) {
-        console.warn(`Échec téléchargement ressource: ${name}`, e);
-      }
+      await downloadFileWithResume(fileUrl, destination, undefined, hash);
     }
 
     sendMessage(win, "resources-sync-complete", "Ressources synchronisées");
   } catch (error) {
     console.error("Erreur synchronisation ressources:", error);
+    sendMessage(win, "resources-sync-error", undefined, error instanceof Error ? error.message : "Erreur de synchronisation des ressources");
   }
 }

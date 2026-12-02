@@ -24,6 +24,46 @@ export interface NewsManifest {
   items: NewsItem[];
 }
 
+export interface NewsResult {
+  items: NewsItem[];
+  cached: boolean;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function normalizeNewsItem(value: unknown): NewsItem {
+  if (!isRecord(value) || typeof value.id !== 'string' || typeof value.title !== 'string' ||
+      typeof value.content !== 'string' || typeof value.author !== 'string') {
+    throw new Error("Format d'actualité invalide");
+  }
+  const type = value.type;
+  const priority = value.priority;
+  const tags = value.tags ?? [];
+  const publishedAt = value.publishedAt ?? value.timestamp ?? Date.now();
+  if (!Array.isArray(tags) || !tags.every(tag => typeof tag === 'string') ||
+      typeof publishedAt !== 'number' || !Number.isFinite(publishedAt)) {
+    throw new Error("Format d'actualité invalide");
+  }
+  const item: NewsItem = {
+    id: value.id,
+    title: value.title,
+    content: value.content,
+    author: value.author,
+    type: type === 'update' || type === 'event' || type === 'warning' || type === 'maintenance' ? type : 'info',
+    priority: priority === 'critical' || priority === 'high' || priority === 'low' ? priority : 'medium',
+    publishedAt,
+    tags
+  };
+  if (typeof value.expiresAt === 'number') item.expiresAt = value.expiresAt;
+  if (typeof value.imageUrl === 'string') item.imageUrl = value.imageUrl;
+  if (isRecord(value.actionButton) && typeof value.actionButton.text === 'string' && typeof value.actionButton.url === 'string') {
+    item.actionButton = { text: value.actionButton.text, url: value.actionButton.url };
+  }
+  return item;
+}
+
 export class NewsService {
   private newsUrl: string;
   private localNewsPath: string;
@@ -43,8 +83,11 @@ export class NewsService {
     }
 
     try {
-      const response = await fetch(this.newsUrl);
-      if (!response.ok) return null;
+      const response = await fetch(this.newsUrl, { signal: AbortSignal.timeout(15000) });
+      if (!response.ok) {
+        console.error(`Erreur HTTP ${response.status} lors du chargement des actualités`);
+        return null;
+      }
 
       const contentType = response.headers.get('content-type');
       if (!contentType || !contentType.includes('application/json')) {
@@ -52,27 +95,21 @@ export class NewsService {
         return null;
       }
 
-      const newsData = await response.json();
+      const newsData: unknown = await response.json();
 
       // Gérer le cas où l'API retourne un tableau ou un objet
-      let items: any[] = [];
+      let items: unknown[];
       if (Array.isArray(newsData)) {
         items = newsData;
-      } else if (newsData.items && Array.isArray(newsData.items)) {
+      } else if (isRecord(newsData) && Array.isArray(newsData.items)) {
         items = newsData.items;
       } else {
-        console.log('Format de données news non reconnu');
+        console.error('Format de données news non reconnu');
         return null;
       }
 
       // Normaliser les items (timestamp -> publishedAt si nécessaire)
-      const normalizedItems = items.map((item: any) => ({
-        ...item,
-        publishedAt: item.publishedAt || item.timestamp || Date.now(),
-        tags: item.tags || [],
-        type: item.type || 'info',
-        priority: item.priority || 'medium'
-      }));
+      const normalizedItems = items.map(normalizeNewsItem);
 
       // Filtrer les actualités expirées
       const now = Date.now();
@@ -81,8 +118,8 @@ export class NewsService {
       );
 
       return {
-        version: newsData.version || '1.0.0',
-        lastUpdated: newsData.lastUpdated || Date.now(),
+        version: isRecord(newsData) && typeof newsData.version === 'string' ? newsData.version : '1.0.0',
+        lastUpdated: isRecord(newsData) && typeof newsData.lastUpdated === 'number' ? newsData.lastUpdated : Date.now(),
         items: validItems
       };
     } catch (error) {
@@ -116,22 +153,26 @@ export class NewsService {
   /**
    * Obtenir les actualités avec fallback local
    */
-  async getNews(): Promise<NewsItem[]> {
+  async getNews(): Promise<NewsResult> {
     // Essayer de récupérer depuis le serveur
     const serverNews = await this.fetchNews();
     if (serverNews) {
-      await this.saveLocalNews(serverNews);
-      return this.sortNewsByPriority(serverNews.items);
+      try {
+        await this.saveLocalNews(serverNews);
+      } catch (error) {
+        console.error("Erreur sauvegarde des actualités locales:", error);
+      }
+      return { items: this.sortNewsByPriority(serverNews.items), cached: false };
     }
 
     // Fallback vers les actualités locales
     const localNews = await this.getLocalNews();
     if (localNews) {
-      return this.sortNewsByPriority(localNews.items);
+      console.warn("Actualités serveur indisponibles, utilisation du cache local");
+      return { items: this.sortNewsByPriority(localNews.items.filter(item => !item.expiresAt || item.expiresAt > Date.now())), cached: true };
     }
 
-    // Actualités par défaut si rien n'est disponible
-    return this.getDefaultNews();
+    throw new Error("Impossible de charger les actualités et aucun cache local n'est disponible");
   }
 
   /**
@@ -151,28 +192,10 @@ export class NewsService {
   }
 
   /**
-   * Actualités par défaut
-   */
-  private getDefaultNews(): NewsItem[] {
-    return [
-      {
-        id: 'welcome',
-        title: 'Bienvenue sur Arma RP',
-        content: 'Merci d\'avoir installé le launcher ! Assurez-vous d\'avoir Arma 3 installé et rejoignez-nous sur le serveur.',
-        author: 'Équipe Arma',
-        type: 'info',
-        priority: 'medium',
-        publishedAt: Date.now(),
-        tags: ['bienvenue', 'info']
-      }
-    ];
-  }
-
-  /**
    * Obtenir les actualités critiques (maintenance, urgence)
    */
   async getCriticalNews(): Promise<NewsItem[]> {
     const allNews = await this.getNews();
-    return allNews.filter(item => item.priority === 'critical');
+    return allNews.items.filter(item => item.priority === 'critical');
   }
 }

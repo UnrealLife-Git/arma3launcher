@@ -50,7 +50,8 @@ services:
       dockerfile: Dockerfile
     container_name: arma3-file-watcher
     volumes:
-      - ./data:/app/data:ro
+      - /home/debian/arma3_hc/@A3URL:/app/data/ressources:ro
+      - /home/debian/arma3_hc/news:/app/data/news:ro
       - ./generated:/app/generated
     env_file:
       - ./manifest-config.env

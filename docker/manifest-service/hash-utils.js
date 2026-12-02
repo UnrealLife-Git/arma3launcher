@@ -49,7 +49,6 @@ async function collectFiles(dir, relativePath, files, extensions) {
     if (entry.name.startsWith('.')) continue;
     if (entry.name === 'manifest.json') continue;
     if (entry.name === 'index.json') continue;
-    if (entry.name === 'news.json') continue;
     if (entry.name === 'node_modules') continue;
     if (entry.name.endsWith('.js')) continue;
     if (entry.name.endsWith('.md')) continue;

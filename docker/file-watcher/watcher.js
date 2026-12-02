@@ -88,10 +88,14 @@ function setupFileWatcher() {
   });
 
   let isProcessing = false;
+  let changesPending = false;
 
   // Fonction pour traiter les changements avec debounce
   const processChanges = async () => {
-    if (isProcessing) return;
+    if (isProcessing) {
+      changesPending = true;
+      return;
+    }
 
     isProcessing = true;
 
@@ -107,6 +111,10 @@ function setupFileWatcher() {
       console.error('❌ Erreur lors du traitement des changements:', error);
     } finally {
       isProcessing = false;
+      if (changesPending) {
+        changesPending = false;
+        void processChanges();
+      }
     }
   };
 

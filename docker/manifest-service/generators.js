@@ -163,8 +163,8 @@ export async function generateNewsIndex(newsDir) {
           const newsData = await fs.readJson(filePath);
           const stats = await fs.stat(filePath);
 
-          // Si c'est un array, traiter chaque élément
-          const items = Array.isArray(newsData) ? newsData : [newsData];
+          const items = Array.isArray(newsData) ? newsData :
+            Array.isArray(newsData.items) ? newsData.items : [newsData];
 
           for (const item of items) {
             // Normaliser le format
@@ -177,8 +177,8 @@ export async function generateNewsIndex(newsDir) {
                                   item.priority === 'highlight' ? 'event' : 'info'),
               // Normaliser priority (info/warning/highlight → low/medium/high)
               priority: item.priority === 'critical' ? 'critical' :
-                       item.priority === 'warning' || item.priority === 'highlight' ? 'high' : 
-                       'medium',
+                       item.priority === 'warning' || item.priority === 'highlight' ? 'high' :
+                       ['low', 'medium', 'high'].includes(item.priority) ? item.priority : 'medium',
               // Assurer les champs requis
               tags: item.tags || [],
               id: item.id || `${path.parse(entry.name).name}-${processed}`

@@ -21,14 +21,14 @@ export const config = {
 
   mods: {
     folderName: "@A3URL",
-    urlMods: "http://188.165.227.197:8080/mods",
-    urlRessources: "http://188.165.227.197:8080/ressources",
-    manifestUrl: "http://188.165.227.197:8080/mods/manifest.json",
+    urlMods: "https://downloads.unreallife.fr/mods",
+    urlRessources: "https://downloads.unreallife.fr/ressources",
+    manifestUrl: "https://downloads.unreallife.fr/mods/manifest.json",
   },
 
   // 📰 Configuration des nouvelles (JSON moderne)
   news: {
-    url: "http://188.165.227.197:8080/news/news.json",
+    url: "https://downloads.unreallife.fr/news/news.json",
     refreshInterval: 300000, // 5 minutes
   },
 

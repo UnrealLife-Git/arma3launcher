@@ -1,6 +1,7 @@
 import fs from "fs-extra";
 import path from "node:path";
 import crypto from "node:crypto";
+import { isSafeFileName, isSha256, secureFetch } from "./DownloadSecurity.ts";
 
 export interface ModFile {
   name: string;
@@ -18,6 +19,29 @@ export interface ServerManifest {
   deltaSupport: boolean;
 }
 
+function validateManifest(value: unknown): ServerManifest {
+  if (!value || typeof value !== "object" || !("files" in value) || !Array.isArray(value.files) ||
+      !("version" in value) || typeof value.version !== "string" ||
+      !("timestamp" in value) || typeof value.timestamp !== "number" || !Number.isFinite(value.timestamp) ||
+      !("totalSize" in value) || typeof value.totalSize !== "number" || !Number.isSafeInteger(value.totalSize) || value.totalSize < 0 ||
+      !("deltaSupport" in value) || typeof value.deltaSupport !== "boolean") {
+    throw new Error("Manifest invalide");
+  }
+  const names = new Set<string>();
+  for (const file of value.files) {
+    if (!file || typeof file !== "object" || typeof file.name !== "string" ||
+        !isSafeFileName(file.name) || !/\.(pbo|bisign)$/i.test(file.name) ||
+        !isSha256(file.hash) || !Number.isSafeInteger(file.size) || file.size < 0 ||
+        typeof file.lastModified !== "number" || !Number.isFinite(file.lastModified)) {
+      throw new Error("Fichier invalide dans le manifest");
+    }
+    const name = file.name.toLowerCase();
+    if (names.has(name)) throw new Error("Noms de fichiers en conflit dans le manifest");
+    names.add(name);
+  }
+  return value as ServerManifest;
+}
+
 export class ManifestService {
   private manifestUrl: string;
   private localManifestPath: string;
@@ -33,7 +57,7 @@ export class ManifestService {
   async fetchServerManifest(): Promise<ServerManifest | null> {
     try {
       console.log(`🔍 Récupération manifest depuis: ${this.manifestUrl}`);
-      const response = await fetch(this.manifestUrl, { 
+      const response = await secureFetch(this.manifestUrl, {
         signal: AbortSignal.timeout(30000) // 30 secondes timeout
       });
       
@@ -42,7 +66,7 @@ export class ManifestService {
         return null;
       }
       
-      const manifest = await response.json();
+      const manifest = validateManifest(await response.json());
       console.log(`✅ Manifest récupéré: ${manifest.files?.length || 0} fichiers`);
       return manifest;
     } catch (error) {
@@ -61,10 +85,10 @@ export class ManifestService {
   async getLocalManifest(): Promise<ServerManifest | null> {
     try {
       if (await fs.pathExists(this.localManifestPath)) {
-        return await fs.readJson(this.localManifestPath);
+        return validateManifest(await fs.readJson(this.localManifestPath));
       }
     } catch (error) {
-      console.error("Erreur lecture manifest local:", error);
+      throw new Error(`Erreur lecture manifest local: ${error instanceof Error ? error.message : String(error)}`);
     }
     return null;
   }
@@ -81,10 +105,11 @@ export class ManifestService {
    * Compare les manifests et retourne seulement les fichiers à télécharger
    * TRÈS RAPIDE - Compare seulement hash + size + lastModified
    */
-  async calculateDelta(localModsPath: string): Promise<{
+  async calculateDelta(localModsPath: string, verifyIntegrity = false): Promise<{
     toDownload: ModFile[];
     toDelete: string[];
     totalDownloadSize: number;
+    serverManifest: ServerManifest;
   }> {
     const serverManifest = await this.fetchServerManifest();
     const localManifest = await this.getLocalManifest();
@@ -146,7 +171,16 @@ export class ManifestService {
         if (hashMismatch || dateMismatch) {
           needsDownload = true;
           reason = hashMismatch ? 'hash différent' : 'modifié';
+        } else if (verifyIntegrity) {
+          const stats = await fs.stat(filePath);
+          if (stats.size !== serverFile.size || await this.calculateFileHash(filePath) !== serverFile.hash) {
+            needsDownload = true;
+            reason = 'fichier corrompu';
+          }
         }
+      } else {
+        needsDownload = true;
+        reason = 'absent du manifest local';
       }
 
       if (needsDownload) {
@@ -194,7 +228,7 @@ export class ManifestService {
     }
 
     console.log(`📊 Résultat: ${toDownload.length} à télécharger, ${toDelete.length} à supprimer`);
-    return { toDownload, toDelete, totalDownloadSize };
+    return { toDownload, toDelete, totalDownloadSize, serverManifest };
   }
 
   /**

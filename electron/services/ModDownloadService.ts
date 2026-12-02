@@ -2,6 +2,7 @@ import fs from "fs-extra";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import crypto from "node:crypto";
+import { secureFetch } from "./DownloadSecurity.ts";
 
 export type ProgressInfo = {
   downloadedBytes: number;
@@ -71,7 +72,7 @@ export async function downloadFileWithResume(
 
       let response: Response;
       try {
-        response = await fetch(url, { 
+        response = await secureFetch(url, {
           headers,
           signal: controller.signal 
         });

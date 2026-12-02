@@ -35,9 +35,17 @@ docker-compose down
 - **Ressources** : `http://localhost/ressources/`
 - **Actualités** : `http://localhost/news/`
 
+Le launcher utilise `https://downloads.unreallife.fr` pour le manifest, les mods et les ressources. Ce domaine doit disposer d'un certificat HTTPS valide et d'un reverse proxy vers le service Nginx Docker. Le launcher refuse les redirections pour ces téléchargements et exige un SHA-256 pour chaque fichier ; l'index des ressources JSON est obligatoire.
+
 ## Configuration
 
-Les mods se trouvent dans `data/mods/` et sont automatiquement détectés par le file-watcher.
+Dans le compose actuel, le générateur lit les mods et les ressources dans `/home/debian/arma3_hc/@A3URL` et les actualités dans `/home/debian/arma3_hc/news`. Le file-watcher surveille ces deux répertoires, y compris les mods dans `addons`.
+
+## Publier les actualités
+
+Le panneau `admin-news-panel.html` conserve les actualités dans le navigateur : il ne les publie pas automatiquement. Copiez le JSON généré dans un fichier `.json` du répertoire d'actualités monté sur `/app/news` (dans la configuration actuelle : `/home/debian/arma3_hc/news`). Le générateur accepte un article, un tableau d'articles ou le format `{ "items": [...] }` du panneau.
+
+Le file-watcher surveille ce même répertoire et régénère `/news/news.json`. Après modification du compose ou du générateur, reconstruisez et redémarrez les services concernés. Le launcher charge les actualités au démarrage, puis toutes les cinq minutes ; un bouton permet aussi de les actualiser. Si le serveur est indisponible, il affiche la dernière copie locale disponible et le signale.
 
 
 ## Gérer les heures de checks
